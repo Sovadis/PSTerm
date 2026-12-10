@@ -1,0 +1,157 @@
+plugins {
+    id 'java'
+    id 'application'
+    id 'jacoco'
+}
+
+group = 'ua.kpi.trpz'
+version = '1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.xerial:sqlite-jdbc:3.54.1.0'
+    implementation 'com.formdev:flatlaf:3.7.2'
+    implementation 'com.google.code.gson:gson:2.14.0'
+
+    testImplementation platform('org.junit:junit-bom:5.14.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+    options.encoding = 'UTF-8'
+}
+
+application {
+    mainClass = 'ua.kpi.trpz.psterm.client.ui.PsTermApp'
+    applicationDefaultJvmArgs = ['-Dfile.encoding=UTF-8']
+}
+
+tasks.register('runServer', JavaExec) {
+    group = 'application'
+    description = 'Runs the stand-alone terminal server (ServerMain)'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'ua.kpi.trpz.psterm.server.app.ServerMain'
+    jvmArgs '-Dfile.encoding=UTF-8'
+    if (project.hasProperty('args')) {
+        args = project.property('args').toString().trim().split(/\s+/).findAll { !it.isEmpty() }
+    }
+}
+
+tasks.register('latencyBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Measures command round-trip latency over TCP'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'ua.kpi.trpz.psterm.tools.LatencyBenchmark'
+    jvmArgs '-Dfile.encoding=UTF-8'
+}
+
+tasks.register('screenshots', JavaExec) {
+    group = 'documentation'
+    description = 'Renders the report screenshots into docs/screenshots'
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ua.kpi.trpz.psterm.tools.ScreenshotMaker'
+    workingDir = projectDir
+    args = ["${projectDir}/docs/screenshots"]
+    jvmArgs '-Dfile.encoding=UTF-8'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    jvmArgs '-Dfile.encoding=UTF-8'
+    maxHeapSize = '512m'
+    testLogging {
+        events 'failed', 'skipped'
+        showStandardStreams = false
+    }
+    finalizedBy 'jacocoTestReport'
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: ['**/client/ui/**', '**/tools/**'])
+    }))
+}
+
+// --- Поставка: jpackage app-image (WiX не потрібен) і zip ---
+
+def distLibsDir = layout.buildDirectory.dir('dist-libs')
+def distDir = layout.buildDirectory.dir('dist')
+def appImageName = 'PSTerminal'
+
+jar {
+    archiveFileName = 'psterm.jar'
+    manifest {
+        attributes 'Main-Class': application.mainClass.get()
+    }
+}
+
+tasks.register('distLibs', Sync) {
+    group = 'distribution'
+    description = 'Collects psterm.jar and its runtime dependencies for jpackage'
+    from(jar)
+    from(configurations.runtimeClasspath)
+    into distLibsDir
+}
+
+tasks.register('jpackageImage', Exec) {
+    group = 'distribution'
+    description = 'Builds the PSTerminal app-image (PSTerminal.exe and PSTerminalServer.exe) with jpackage'
+    dependsOn 'distLibs'
+    def jpackage = javaToolchains.launcherFor(java.toolchain).get()
+            .metadata.installationPath.file('bin/jpackage.exe').asFile
+    def serverLauncher = layout.buildDirectory.file('dist-config/PSTerminalServer.properties')
+    inputs.dir(distLibsDir)
+    outputs.dir(distDir.map { it.dir(appImageName) })
+    doFirst {
+        delete distDir.get().dir(appImageName)
+        def file = serverLauncher.get().asFile
+        file.parentFile.mkdirs()
+        file.text = [
+            'main-jar=psterm.jar',
+            'main-class=ua.kpi.trpz.psterm.server.app.ServerMain',
+            'win-console=true',
+            'description=PSTerminal server',
+        ].join(System.lineSeparator()) + System.lineSeparator()
+    }
+    executable = jpackage
+    args '--type', 'app-image',
+         '--name', appImageName,
+         '--app-version', project.version,
+         '--description', 'PSTerminal - graphical PowerShell terminal',
+         '--input', distLibsDir.get().asFile,
+         '--main-jar', 'psterm.jar',
+         '--main-class', application.mainClass.get(),
+         '--dest', distDir.get().asFile,
+         '--add-modules', 'java.se,jdk.unsupported',
+         '--java-options', '-Dfile.encoding=UTF-8',
+         '--jlink-options', '--strip-debug --no-man-pages --no-header-files',
+         '--add-launcher', 'PSTerminalServer=' + serverLauncher.get().asFile
+}
+
+tasks.register('packageApp', Zip) {
+    group = 'distribution'
+    description = 'Packages the app-image as build/dist/PSTerminal-1.0-win64.zip'
+    dependsOn 'jpackageImage'
+    from(distDir.map { it.dir(appImageName) }) {
+        into appImageName
+    }
+    destinationDirectory = distDir
+    archiveFileName = "${appImageName}-${project.version}-win64.zip"
+}
